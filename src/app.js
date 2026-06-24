@@ -12,9 +12,22 @@ const reportRoutes = require("./routes/reports");
 const notificationRoutes = require("./routes/notifications");
 const { startScheduler } = require("./jobs/scheduler");
 
-const app = express();
-app.use(cors());
-app.use(express.json());
+const allowedOrigins = [
+  "http://localhost:5173", // local dev
+  "https://library-frontend-pearl.vercel.app", // your live frontend
+];
+
+app.use(
+  cors({
+    origin: function (origin, callback) {
+      // allow tools like curl/Postman (no origin) and any listed origin
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      callback(new Error("Not allowed by CORS"));
+    },
+  }),
+);
 
 app.get("/", (req, res) => res.json({ status: "Library API is running" }));
 app.use("/api/auth", authRoutes);
