@@ -110,36 +110,127 @@ router.post(
 );
 
 // STAFF: import a book by ISBN from Open Library
-router.post('/import/isbn', authenticate, authorize('admin', 'librarian'), async (req, res) => {
-  const { isbn } = req.body;
-  if (!isbn) return res.status(400).json({ error: 'isbn is required' });
-  try {
-    const bookRes = await fetch(`https://openlibrary.org/isbn/${isbn}.json`);
-    if (!bookRes.ok) return res.status(404).json({ error: 'ISBN not found on Open Library' });
-    const data = await bookRes.json();
+router.post(
+  "/import/isbn",
+  authenticate,
+  authorize("admin", "librarian"),
+  async (req, res) => {
+    const { isbn } = req.body;
+    if (!isbn) return res.status(400).json({ error: "isbn is required" });
+    try {
+      const bookRes = await fetch(`https://openlibrary.org/isbn/${isbn}.json`);
+      if (!bookRes.ok)
+        return res
+          .status(404)
+          .json({ error: "ISBN not found on Open Library" });
+      const data = await bookRes.json();
 
-    // Author needs a second lookup (Open Library stores it by key)
-    let author = null;
-    if (data.authors?.[0]?.key) {
-      const aRes = await fetch(`https://openlibrary.org${data.authors[0].key}.json`);
-      if (aRes.ok) author = (await aRes.json()).name;
-    }
+      // Author needs a second lookup (Open Library stores it by key)
+      let author = null;
+      if (data.authors?.[0]?.key) {
+        const aRes = await fetch(
+          `https://openlibrary.org${data.authors[0].key}.json`,
+        );
+        if (aRes.ok) author = (await aRes.json()).name;
+      }
 
-    const coverId = data.covers?.[0];
-    const cover = coverId ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : null;
-    const year = data.publish_date ? parseInt(data.publish_date.match(/\d{4}/)?.[0]) || null : null;
+      const coverId = data.covers?.[0];
+      const cover = coverId
+        ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+        : null;
+      const year = data.publish_date
+        ? parseInt(data.publish_date.match(/\d{4}/)?.[0]) || null
+        : null;
 
-    const result = await pool.query(
-      `INSERT INTO books (title, author, isbn, publisher, publication_year, cover_image_url)
+      const result = await pool.query(
+        `INSERT INTO books (title, author, isbn, publisher, publication_year, cover_image_url)
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [data.title, author, isbn, data.publishers?.[0] || null, year, cover]
-    );
-    res.status(201).json(result.rows[0]);
-  } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'This ISBN is already in the catalogue' });
-    console.error(err);
-    res.status(500).json({ error: 'Something went wrong' });
-  }
-});
+        [data.title, author, isbn, data.publishers?.[0] || null, year, cover],
+      );
+      res.status(201).json(result.rows[0]);
+    } catch (err) {
+      if (err.code === "23505")
+        return res
+          .status(409)
+          .json({ error: "This ISBN is already in the catalogue" });
+      console.error(err);
+      res.status(500).json({ error: "Something went wrong" });
+    }
+  },
+);
+
+// STAFF: bulk-add real books from Open Library by subject
+router.post(
+  "/bulk/subject",
+  authenticate,
+  authorize("admin", "librarian"),
+  async (req, res) => {
+    const { subject, limit } = req.body;
+    if (!subject)
+      return res.status(400).json({ error: "A subject is required" });
+    const count = Math.min(parseInt(limit) || 12, 30); // cap at 30 per batch
+
+    try {
+      const olRes = await fetch(
+        `https://openlibrary.org/subjects/${encodeURIComponent(subject.toLowerCase())}.json?limit=${count}`,
+      );
+      if (!olRes.ok)
+        return res.status(502).json({ error: "Could not reach Open Library" });
+      const data = await olRes.json();
+      const works = data.works || [];
+      if (works.length === 0)
+        return res
+          .status(404)
+          .json({ error: "No books found for that subject" });
+
+      let added = 0;
+      let skipped = 0;
+
+      for (const work of works) {
+        const title = work.title;
+        const author = work.authors?.[0]?.name || null;
+        const cover = work.cover_id
+          ? `https://covers.openlibrary.org/b/id/${work.cover_id}-L.jpg`
+          : null;
+        // Open Library gives an ISBN sometimes via availability; fall back to a unique key
+        const isbn =
+          work.cover_edition_key || work.key?.replace("/works/", "") || null;
+
+        try {
+          // Insert the book; skip silently if the ISBN already exists
+          const bookResult = await pool.query(
+            `INSERT INTO books (title, author, isbn, cover_image_url)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (isbn) DO NOTHING
+           RETURNING id`,
+            [title, author, isbn, cover],
+          );
+          if (bookResult.rows.length === 0) {
+            skipped++;
+            continue; // already in catalogue
+          }
+          // Give the new book one physical copy so it's borrowable
+          await pool.query(`INSERT INTO copies (book_id) VALUES ($1)`, [
+            bookResult.rows[0].id,
+          ]);
+          added++;
+        } catch {
+          skipped++; // any per-book error just skips that one
+        }
+      }
+
+      res
+        .status(201)
+        .json({
+          message: `Added ${added} book(s), skipped ${skipped} duplicate(s).`,
+          added,
+          skipped,
+        });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Something went wrong" });
+    }
+  },
+);
 
 module.exports = router;
